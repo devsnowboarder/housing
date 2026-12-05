@@ -1,3 +1,4 @@
+Bash
 #!/bin/bash
 set -e
 
@@ -15,7 +16,7 @@ fi
 if [ -f "requirements.txt" ]; then
   .venv/bin/pip install -r requirements.txt -q
 else
-  .venv/bin/pip install requests pandas plotly -q
+  .venv/bin/pip install homeharvest pandas requests pymysql -q
 fi
 
 echo "Running $SCRIPT_DIR/houseSearch.py..."
