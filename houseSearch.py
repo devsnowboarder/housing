@@ -1,601 +1,531 @@
 import json
+import math
 import os
+import re
 import time
 import urllib.parse
-import webbrowser
+from datetime import datetime
+from typing import Dict, List, Tuple
+from zoneinfo import ZoneInfo
+
 import pandas as pd
 from homeharvest import scrape_property
 
-# --- FILE PATHS ---
-LOCATION_FILE = "location/location.txt"
-OUTPUT_FILE = "peninsula_homes_for_sale.html"
+# --- Configuration ---
+LOCATION_FILE = os.path.join("location", "location.txt")
 SEEN_FILE = "seen_listings.json"
-
-# --- DEFAULT FALLBACK VALUES ---
-DEFAULT_CONFIG = {
-    "MAX_PRICE": 1500000,
-    "MIN_BEDROOMS": 3,
-    "MAX_HOA": None,
-    "HIDE_PENDING": False,
-    "DOWN_PAYMENT_PCT": 0.20,
-    "INTEREST_RATE": 0.0728,
-    "LOAN_TERM_YEARS": 30,
-    "PROPERTY_TAX_RATE": 0.0123,
-    "ANNUAL_HOME_INSURANCE": 1800,
-}
-
-DEFAULT_LOCATIONS = [
-    # "Daly City, CA",
-    # "South San Francisco, CA",
-    # "San Bruno, CA",
-    # "Millbrae, CA",
-    # "Burlingame, CA",
-    "San Mateo, CA",
-    "Redwood City, CA",
-    "Menlo Park, CA",
-    "Palo Alto, CA",
-    "Mountain View, CA",
-]
+REPORT_DIR = "htmlReport"
+OUTPUT_HTML = "peninsula_homes_for_sale.html"
+REFRESH_SECONDS = 1800  # Auto-refresh browser every 30 minutes
+REQUEST_DELAY_SECONDS = 1.5  # Pause between city requests to avoid rate limits
 
 
-def parse_value(raw_val):
-    """Convert string values from location.txt into None, bool, int, or float."""
-    val = raw_val.strip()
-    lower = val.lower()
-    if lower in ("none", "null", ""):
-        return None
-    if lower == "true":
-        return True
-    if lower == "false":
-        return False
-    try:
-        return int(val)
-    except ValueError:
-        pass
-    try:
-        return float(val)
-    except ValueError:
-        return val
-
-
-def load_from_location_file(filepath):
-    """Read both KEY=VALUE settings and city/ZIP lines from location.txt."""
-    config = dict(DEFAULT_CONFIG)
-
-    if not os.path.exists(filepath):
-        print(f"'{filepath}' not found. Creating it with default settings and Peninsula cities...")
-        parent_dir = os.path.dirname(filepath)
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write("# --- SEARCH SETTINGS ---\n")
-            f.write(f"MAX_PRICE = {config['MAX_PRICE']}\n")
-            f.write(f"MIN_BEDROOMS = {config['MIN_BEDROOMS']}\n")
-            f.write(f"MAX_HOA = {config['MAX_HOA']}\n")
-            f.write(f"HIDE_PENDING = {config['HIDE_PENDING']}\n\n")
-            f.write("# --- MORTGAGE SETTINGS ---\n")
-            f.write(f"DOWN_PAYMENT_PCT = {config['DOWN_PAYMENT_PCT']}\n")
-            f.write(f"INTEREST_RATE = {config['INTEREST_RATE']}\n")
-            f.write(f"LOAN_TERM_YEARS = {config['LOAN_TERM_YEARS']}\n")
-            f.write(f"PROPERTY_TAX_RATE = {config['PROPERTY_TAX_RATE']}\n")
-            f.write(f"ANNUAL_HOME_INSURANCE = {config['ANNUAL_HOME_INSURANCE']}\n\n")
-            f.write("# --- LOCATIONS (one city or ZIP code per line) ---\n")
-            f.write("\n".join(DEFAULT_LOCATIONS) + "\n")
-        return config, list(DEFAULT_LOCATIONS)
-
-    locations = []
-    seen = set()
-
-    with open(filepath, "r", encoding="utf-8") as f:
-        for line in f:
-            cleaned = line.strip()
-            if not cleaned or cleaned.startswith("#"):
-                continue
-
-            if "=" in cleaned:
-                key, raw_val = cleaned.split("=", 1)
-                key = key.strip().upper()
-                if key in config:
-                    config[key] = parse_value(raw_val)
-            else:
-                if cleaned not in seen:
-                    locations.append(cleaned)
-                    seen.add(cleaned)
-
-    return config, locations
-
-
-def load_seen_history(filepath):
-    """Load previously seen listings as {listing_id: last_price}."""
-    if not os.path.exists(filepath):
-        return {}
-    with open(filepath, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if isinstance(data, list):
-        return {item: None for item in data}
-    return data
-
-
-def save_seen_history(history, filepath):
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2, sort_keys=True)
-
-
-def get_listing_id(row):
-    """Use property_id if available, otherwise fall back to property_url."""
-    pid = row.get("property_id")
-    if pd.notna(pid):
-        return str(pid)
-    url = row.get("property_url")
-    return str(url) if pd.notna(url) else str(row.get("formatted_address", ""))
-
-
-def format_listing_status(raw_status):
-    """Normalize HomeHarvest status values into clean display labels."""
-    if pd.isna(raw_status):
-        return "Active"
-    s = str(raw_status).strip().upper()
-    if s in ("FOR_SALE", "ACTIVE"):
-        return "Active"
-    if "PENDING" in s:
-        return "Pending"
-    if "CONTINGENT" in s:
-        return "Contingent"
-    return s.replace("_", " ").title()
-
-
-def estimate_monthly_payment(price, hoa_fee, config):
-    """Calculate all-in monthly cost: Mortgage (P&I) + Property Tax + Insurance + HOA."""
-    if pd.isna(price) or price <= 0:
-        return None
-
-    price_f = float(price)
-    principal = price_f * (1 - config["DOWN_PAYMENT_PCT"])
-    monthly_rate = config["INTEREST_RATE"] / 12
-    num_payments = config["LOAN_TERM_YEARS"] * 12
-
-    if monthly_rate == 0:
-        mortgage = principal / num_payments
-    else:
-        mortgage = principal * (
-            monthly_rate * (1 + monthly_rate) ** num_payments
-        ) / ((1 + monthly_rate) ** num_payments - 1)
-
-    monthly_tax = (price_f * config["PROPERTY_TAX_RATE"]) / 12
-    monthly_insurance = config["ANNUAL_HOME_INSURANCE"] / 12
-    hoa = float(hoa_fee) if pd.notna(hoa_fee) and float(hoa_fee) > 0 else 0.0
-
-    return {
-        "total": mortgage + monthly_tax + monthly_insurance + hoa,
-        "mortgage": mortgage,
-        "tax": monthly_tax,
-        "insurance": monthly_insurance,
-        "hoa": hoa,
+def load_settings(filepath: str) -> Dict[str, object]:
+    """Read search locations and filter settings from location/location.txt."""
+    settings: Dict[str, object] = {
+        "locations": [
+            "San Mateo, CA",
+            "Redwood City, CA",
+            "Menlo Park, CA",
+            "Palo Alto, CA",
+            "Mountain View, CA",
+        ],
+        "max_price": 1500000,
+        "min_beds": 3,
+        "down_payment_pct": 0.20,
+        "interest_rate": 0.065,
+        "property_tax_rate": 0.0125,
     }
 
+    if not os.path.exists(filepath):
+        return settings
 
-def search_peninsula_free(cities, max_price, min_beds):
-    frames = []
-
-    for city in cities:
-        print(f"Searching homes for sale in {city}...")
-        try:
-            df = scrape_property(
-                location=city,
-                listing_type="for_sale",
-                price_max=max_price,
-                beds_min=min_beds,
-                sort_by="list_price",
-                parallel=False,
-            )
-            if df is not None and not df.empty:
-                frames.append(df)
-        except Exception as e:
-            print(f"Error fetching {city}: {e}")
-
-        time.sleep(2)
-
-    if not frames:
-        return pd.DataFrame()
-
-    combined = pd.concat(frames, ignore_index=True)
-    if "property_id" in combined.columns:
-        combined = combined.drop_duplicates(subset=["property_id"])
-    return combined
-
-
-def save_to_html(df, seen_history, filename, config):
-    df = df.copy()
-
-    if "status" in df.columns:
-        df["listing_status"] = df["status"].apply(format_listing_status)
-    else:
-        df["listing_status"] = "Active"
-
-    if config["HIDE_PENDING"]:
-        df = df[~df["listing_status"].isin(["Pending", "Contingent"])]
-
-    if config["MAX_HOA"] is not None and "hoa_fee" in df.columns:
-        df = df[df["hoa_fee"].isna() | (df["hoa_fee"] <= config["MAX_HOA"])]
-
-    df["listing_key"] = df.apply(get_listing_id, axis=1)
-
-    change_statuses = []
-    price_drops = []
-    prev_prices = []
-    updated_history = dict(seen_history)
-
-    for _, row in df.iterrows():
-        key = row["listing_key"]
-        curr_price = float(row["list_price"]) if pd.notna(row.get("list_price")) else None
-
-        if key not in seen_history:
-            change_statuses.append(2)  # New listing
-            price_drops.append(0)
-            prev_prices.append(None)
-        else:
-            old_price = seen_history.get(key)
-            if old_price is not None and curr_price is not None and curr_price < old_price:
-                change_statuses.append(1)  # Price drop
-                price_drops.append(old_price - curr_price)
-                prev_prices.append(old_price)
+    locations: List[str] = []
+    with open(filepath, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" in line:
+                key, val = [part.strip() for part in line.split("=", 1)]
+                key_lower = key.lower()
+                if key_lower == "max_price":
+                    settings["max_price"] = float(val)
+                elif key_lower == "min_beds":
+                    settings["min_beds"] = int(val)
+                elif key_lower == "down_payment_pct":
+                    settings["down_payment_pct"] = float(val)
+                elif key_lower == "interest_rate":
+                    settings["interest_rate"] = float(val)
+                elif key_lower == "property_tax_rate":
+                    settings["property_tax_rate"] = float(val)
             else:
-                change_statuses.append(0)  # Unchanged
-                price_drops.append(0)
-                prev_prices.append(None)
+                locations.append(line)
 
-        if curr_price is not None:
-            updated_history[key] = curr_price
-        elif key not in updated_history:
-            updated_history[key] = None
+    if locations:
+        settings["locations"] = locations
+    return settings
 
-    df["change_status"] = change_statuses
-    df["price_drop"] = price_drops
-    df["prev_price"] = prev_prices
 
-    df = df.sort_values(by=["change_status", "list_price"], ascending=[False, True])
+def load_seen_listings(filepath: str) -> Dict[str, Dict[str, object]]:
+    """Load previously tracked listings and prices from seen_listings.json."""
+    if not os.path.exists(filepath):
+        return {}
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
 
-    new_count = int((df["change_status"] == 2).sum())
-    drop_count = int((df["change_status"] == 1).sum())
-    rows_html = []
+
+def save_seen_listings(filepath: str, seen_data: Dict[str, Dict[str, object]]) -> None:
+    """Persist updated listing history to seen_listings.json."""
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(seen_data, f, indent=2)
+
+
+def calculate_monthly_payment(
+    price: float,
+    hoa: float,
+    down_pct: float,
+    annual_rate: float,
+    tax_rate: float,
+) -> float:
+    """Estimate monthly P&I + California property tax + HOA."""
+    loan_amount = price * (1.0 - down_pct)
+    monthly_rate = annual_rate / 12.0
+    num_payments = 30 * 12
+
+    if monthly_rate > 0:
+        principal_interest = (
+            loan_amount
+            * (monthly_rate * math.pow(1 + monthly_rate, num_payments))
+            / (math.pow(1 + monthly_rate, num_payments) - 1)
+        )
+    else:
+        principal_interest = loan_amount / num_payments
+
+    monthly_tax = (price * tax_rate) / 12.0
+    return principal_interest + monthly_tax + hoa
+
+
+def safe_str(val: object, default: str = "") -> str:
+    """Safely convert pandas/numpy values (including pd.NA) to str."""
+    if val is None or pd.isna(val):
+        return default
+    text = str(val).strip()
+    return default if text.lower() in ("nan", "<na>", "none") else text
+
+
+def safe_float(val: object, default: float = 0.0) -> float:
+    """Safely convert pandas/numpy values (including pd.NA) to float."""
+    if val is None or pd.isna(val):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_int(val: object, default: int = 0) -> int:
+    """Safely convert pandas/numpy values (including pd.NA) to int."""
+    if val is None or pd.isna(val):
+        return default
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def slugify_city(location_str: str) -> str:
+    """Convert 'San Mateo, CA' into a clean filename slug 'san_mateo_ca'."""
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", location_str.strip().lower()).strip("_")
+    return cleaned or "city_report"
+
+
+def build_rows_from_df(
+    df: pd.DataFrame,
+    settings: Dict[str, object],
+    seen_listings: Dict[str, Dict[str, object]],
+    iso_now: str,
+) -> Tuple[List[str], int, int]:
+    """Filter listings, update seen_listings, and build HTML table rows."""
+    max_price = float(settings["max_price"])  # type: ignore[arg-type]
+    min_beds = int(settings["min_beds"])  # type: ignore[arg-type]
+    down_pct = float(settings["down_payment_pct"])  # type: ignore[arg-type]
+    annual_rate = float(settings["interest_rate"])  # type: ignore[arg-type]
+    tax_rate = float(settings["property_tax_rate"])  # type: ignore[arg-type]
+
+    rows_html: List[str] = []
+    new_count = 0
+    drop_count = 0
 
     for _, row in df.iterrows():
-        c_status = row["change_status"]
-        l_status = row["listing_status"]
-        price_val = row.get("list_price")
-        price_num = float(price_val) if pd.notna(price_val) else -1
-        price_str = f"${int(price_val):,}" if pd.notna(price_val) else "N/A"
+        price = safe_float(row.get("list_price"))
+        beds = safe_int(row.get("beds"))
+        baths = safe_float(row.get("full_baths")) + 0.5 * safe_float(row.get("half_baths"))
+        sqft = safe_int(row.get("sqft"))
+        hoa = safe_float(row.get("hoa_fee"))
 
-        if c_status == 2:
-            row_class = ' class="new-listing"'
-            price_cell = f'<span class="badge badge-new">NEW</span> {price_str}'
-        elif c_status == 1:
-            row_class = ' class="price-drop"'
-            drop_str = f"-${int(row['price_drop']):,}"
-            old_str = f"${int(row['prev_price']):,}"
-            price_cell = (
-                f'<span class="badge badge-drop">DROP {drop_str}</span> '
-                f'{price_str} <span class="old-price">{old_str}</span>'
-            )
-        else:
-            row_class = ""
-            price_cell = price_str
+        if price <= 0 or price > max_price or beds < min_beds:
+            continue
 
-        status_lower = l_status.lower()
-        if status_lower == "active":
-            status_pill = f'<span class="status-pill status-active">{l_status}</span>'
-        elif status_lower in ("pending", "contingent"):
-            status_pill = f'<span class="status-pill status-pending">{l_status}</span>'
-        else:
-            status_pill = f'<span class="status-pill status-other">{l_status}</span>'
-
-        hoa_val = row.get("hoa_fee")
-        if pd.notna(hoa_val) and float(hoa_val) > 0:
-            hoa_num = float(hoa_val)
-            hoa_str = f"${int(hoa_num):,}/mo"
-        else:
-            hoa_num = 0
-            hoa_str = "None"
-
-        est = estimate_monthly_payment(price_val, hoa_val, config)
-        if est is not None:
-            monthly_num = round(est["total"], 2)
-            tooltip = (
-                f"P&amp;I: ${int(round(est['mortgage'])):,} | "
-                f"Tax: ${int(round(est['tax'])):,} | "
-                f"Ins: ${int(round(est['insurance'])):,} | "
-                f"HOA: ${int(round(est['hoa'])):,}"
-            )
-            monthly_str = f'<strong title="{tooltip}" class="est-total">${int(round(est["total"])):,}/mo</strong>'
-        else:
-            monthly_num = -1
-            monthly_str = "N/A"
-
-        beds_val = row.get("beds")
-        beds_num = float(beds_val) if pd.notna(beds_val) else -1
-        beds_str = int(beds_num) if beds_num >= 0 and beds_num.is_integer() else (beds_num if beds_num >= 0 else "N/A")
-
-        baths_val = row.get("full_baths")
-        baths_num = float(baths_val) if pd.notna(baths_val) else -1
-        baths_str = int(baths_num) if baths_num >= 0 and baths_num.is_integer() else (baths_num if baths_num >= 0 else "N/A")
-
-        sqft_val = row.get("sqft")
-        sqft_num = float(sqft_val) if pd.notna(sqft_val) else -1
-        sqft_str = f"{int(sqft_num):,}" if sqft_num >= 0 else "N/A"
-
-        # Price per sq ft
-        if price_num > 0 and sqft_num > 0:
-            ppsf_num = round(price_num / sqft_num, 2)
-            ppsf_str = f"${int(round(ppsf_num)):,}"
-        else:
-            ppsf_num = -1
-            ppsf_str = "N/A"
-
-        # Days on market
-        dom_val = row.get("days_on_mls")
-        if pd.isna(dom_val):
-            dom_val = row.get("days_on_market")
-        if pd.notna(dom_val):
-            dom_num = int(float(dom_val))
-            dom_str = f"{dom_num}d"
-        else:
-            dom_num = -1
-            dom_str = "N/A"
-
-        address = str(row.get("formatted_address", "N/A"))
-        url = row.get("property_url")
-        photo_url = row.get("primary_photo")
-
-        # Thumbnail photo (clickable if listing URL exists)
-        if pd.notna(photo_url) and str(photo_url).startswith("http"):
-            img_tag = f'<img src="{photo_url}" class="thumb" loading="lazy" alt="Home photo">'
-            photo_cell = f'<a href="{url}" target="_blank">{img_tag}</a>' if pd.notna(url) else img_tag
-        else:
-            photo_cell = '<div class="no-photo">No Photo</div>'
-
-        # Listing + Google Maps links
-        links = []
-        if pd.notna(url):
-            links.append(f'<a href="{url}" target="_blank">Listing</a>')
-        if address and address != "N/A":
-            maps_url = f"https://www.google.com/maps/search/?api=1&query={urllib.parse.quote_plus(address)}"
-            links.append(f'<a href="{maps_url}" target="_blank">Map</a>')
-        links_cell = " &bull; ".join(links) if links else "N/A"
-
-        rows_html.append(
-            f'<tr{row_class} data-status="{status_lower}">'
-            f"<td>{photo_cell}</td>"
-            f'<td data-sort="{price_num}">{price_cell}</td>'
-            f'<td data-sort="{status_lower}">{status_pill}</td>'
-            f'<td data-sort="{monthly_num}">{monthly_str}</td>'
-            f'<td data-sort="{hoa_num}">{hoa_str}</td>'
-            f'<td data-sort="{beds_num}">{beds_str}</td>'
-            f'<td data-sort="{baths_num}">{baths_str}</td>'
-            f'<td data-sort="{sqft_num}">{sqft_str}</td>'
-            f'<td data-sort="{ppsf_num}">{ppsf_str}</td>'
-            f'<td data-sort="{dom_num}">{dom_str}</td>'
-            f'<td data-sort="{address.lower()}">{address}</td>'
-            f'<td class="links-cell">{links_cell}</td>'
-            f"</tr>"
+        street = safe_str(row.get("street"))
+        city = safe_str(row.get("city"))
+        state = safe_str(row.get("state"), "CA")
+        zip_code = safe_str(row.get("zip_code"))
+        full_address = ", ".join(
+            filter(None, [street, city, f"{state} {zip_code}".strip()])
         )
 
-    rate_pct = f"{config['INTEREST_RATE'] * 100:.2f}%"
-    down_pct = f"{int(config['DOWN_PAYMENT_PCT'] * 100)}%"
-    tax_pct = f"{config['PROPERTY_TAX_RATE'] * 100:.2f}%"
-    loan_years = config["LOAN_TERM_YEARS"]
-    annual_ins = config["ANNUAL_HOME_INSURANCE"]
-    total_count = len(df)
+        property_url = safe_str(row.get("property_url"), "#")
+        listing_id = property_url if property_url != "#" else full_address
+        if not listing_id:
+            continue
 
-    full_html = f"""<!DOCTYPE html>
+        photo_url = safe_str(row.get("primary_photo"))
+        maps_query = urllib.parse.quote_plus(full_address)
+        maps_url = f"https://www.google.com/maps/search/?api=1&query={maps_query}"
+
+        badge_html = ""
+        if listing_id not in seen_listings:
+            badge_html = '<span class="badge badge-new">NEW</span>'
+            new_count += 1
+            seen_listings[listing_id] = {
+                "address": full_address,
+                "price": price,
+                "first_seen": iso_now,
+                "last_seen": iso_now,
+            }
+        else:
+            prev_price = safe_float(seen_listings[listing_id].get("price"), price)
+            if price < prev_price:
+                diff = prev_price - price
+                badge_html = f'<span class="badge badge-drop">-${diff:,.0f} DROP</span>'
+                drop_count += 1
+            seen_listings[listing_id]["price"] = price
+            seen_listings[listing_id]["last_seen"] = iso_now
+
+        monthly_est = calculate_monthly_payment(
+            price=price,
+            hoa=hoa,
+            down_pct=down_pct,
+            annual_rate=annual_rate,
+            tax_rate=tax_rate,
+        )
+
+        img_tag = (
+            f'<img src="{photo_url}" alt="Home thumbnail" class="thumb" loading="lazy">'
+            if photo_url
+            else '<div class="thumb-placeholder">No Photo</div>'
+        )
+
+        rows_html.append(
+            f"""
+            <tr>
+                <td>{img_tag}</td>
+                <td>
+                    <a href="{property_url}" target="_blank" class="addr-link">{full_address}</a>
+                    {badge_html}<br>
+                    <a href="{maps_url}" target="_blank" class="map-link">View on Google Maps &rarr;</a>
+                </td>
+                <td class="num"><strong>${price:,.0f}</strong></td>
+                <td class="num">${monthly_est:,.0f}/mo</td>
+                <td class="num">{beds} bd / {baths:g} ba</td>
+                <td class="num">{sqft:,} sqft</td>
+                <td class="num">${hoa:,.0f}/mo</td>
+            </tr>
+            """
+        )
+
+    return rows_html, new_count, drop_count
+
+
+def render_html_report(
+    page_title: str,
+    rows_html: List[str],
+    scrape_timestamp: str,
+    new_count: int,
+    drop_count: int,
+    refresh_seconds: int,
+    nav_links_html: str = "",
+) -> str:
+    """Render a complete standalone HTML report."""
+    table_body = (
+        "\n".join(rows_html)
+        if rows_html
+        else '<tr><td colspan="7" style="text-align:center;padding:24px;">No matching listings found.</td></tr>'
+    )
+
+    return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Peninsula Homes for Sale</title>
+    <meta http-equiv="refresh" content="{refresh_seconds}">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{page_title}</title>
     <style>
-        body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 24px; background: #f9f9f9; }}
-        h1 {{ color: #222; margin-bottom: 5px; }}
-        .summary {{ color: #555; margin-bottom: 16px; font-size: 15px; line-height: 1.6; }}
-        .controls {{ display: flex; align-items: center; gap: 18px; margin-bottom: 16px; flex-wrap: wrap; }}
-        #searchInput {{
-            padding: 10px 14px;
-            width: 340px;
-            max-width: 100%;
-            font-size: 14px;
-            border: 1px solid #ccc;
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background-color: #f8fafc;
+            color: #0f172a;
+            margin: 0;
+            padding: 24px;
+        }}
+        .container {{
+            max-width: 1200px;
+            margin: 0 auto;
+        }}
+        h1 {{
+            margin: 0 0 12px 0;
+            font-size: 1.6rem;
+        }}
+        .city-nav {{
+            margin-bottom: 14px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }}
+        .city-nav a {{
+            background-color: #e2e8f0;
+            color: #1e293b;
+            padding: 5px 10px;
             border-radius: 6px;
-            box-shadow: inset 0 1px 2px rgba(0,0,0,0.05);
+            text-decoration: none;
+            font-size: 0.84rem;
+            font-weight: 500;
         }}
-        #searchInput:focus {{ outline: none; border-color: #2c3e50; }}
-        .toggle-label {{ font-size: 14px; color: #333; cursor: pointer; display: flex; align-items: center; gap: 6px; user-select: none; }}
-        #visibleCount {{ color: #555; font-size: 14px; }}
-        table {{ border-collapse: collapse; width: 100%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.1); font-size: 14px; }}
-        th, td {{ padding: 10px 12px; text-align: left; border-bottom: 1px solid #ddd; vertical-align: middle; }}
-        th {{ background-color: #2c3e50; color: white; user-select: none; white-space: nowrap; }}
-        th.sortable {{ cursor: pointer; }}
-        th.sortable:hover {{ background-color: #34495e; }}
-        .sort-arrow {{ font-size: 11px; margin-left: 4px; opacity: 0.7; }}
-        tr:hover {{ background-color: #f1f5f9; }}
-        tr.new-listing {{ background-color: #ecfdf5; }}
-        tr.new-listing:hover {{ background-color: #d1fae5; }}
-        tr.price-drop {{ background-color: #fffbeb; }}
-        tr.price-drop:hover {{ background-color: #fef3c7; }}
-        .thumb {{
-            width: 84px;
-            height: 60px;
-            object-fit: cover;
+        .city-nav a:hover {{
+            background-color: #cbd5e1;
+        }}
+        .scrape-banner {{
+            background-color: #eff6ff;
+            border-left: 4px solid #2563eb;
+            color: #1e3a8a;
+            font-size: 0.92rem;
+            padding: 12px 16px;
+            margin-bottom: 20px;
             border-radius: 4px;
-            display: block;
-            border: 1px solid #ddd;
+            display: flex;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
         }}
-        .no-photo {{
-            width: 84px;
-            height: 60px;
-            background: #e5e7eb;
-            color: #6b7280;
-            font-size: 11px;
+        table {{
+            width: 100%;
+            border-collapse: collapse;
+            background: #ffffff;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+            border-radius: 8px;
+            overflow: hidden;
+        }}
+        th, td {{
+            padding: 12px 14px;
+            border-bottom: 1px solid #e2e8f0;
+            text-align: left;
+            vertical-align: middle;
+        }}
+        th {{
+            background-color: #1e293b;
+            color: #ffffff;
+            font-weight: 600;
+            font-size: 0.85rem;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+        }}
+        tr:hover {{
+            background-color: #f1f5f9;
+        }}
+        .num {{
+            text-align: right;
+            white-space: nowrap;
+        }}
+        .thumb {{
+            width: 110px;
+            height: 75px;
+            object-fit: cover;
+            border-radius: 6px;
+            display: block;
+        }}
+        .thumb-placeholder {{
+            width: 110px;
+            height: 75px;
+            background: #e2e8f0;
+            color: #64748b;
+            font-size: 0.75rem;
             display: flex;
             align-items: center;
             justify-content: center;
-            border-radius: 4px;
+            border-radius: 6px;
+        }}
+        .addr-link {{
+            color: #0f172a;
+            font-weight: 600;
+            text-decoration: none;
+        }}
+        .addr-link:hover {{
+            color: #2563eb;
+            text-decoration: underline;
+        }}
+        .map-link {{
+            display: inline-block;
+            margin-top: 4px;
+            font-size: 0.82rem;
+            color: #2563eb;
+            text-decoration: none;
         }}
         .badge {{
-            color: white;
-            font-size: 11px;
-            font-weight: bold;
-            padding: 2px 6px;
-            border-radius: 4px;
-            margin-right: 6px;
+            display: inline-block;
+            margin-left: 6px;
+            padding: 2px 7px;
+            font-size: 0.72rem;
+            font-weight: 700;
+            border-radius: 999px;
             vertical-align: middle;
         }}
-        .badge-new {{ background-color: #10b981; }}
-        .badge-drop {{ background-color: #d97706; }}
-        .status-pill {{
-            font-size: 12px;
-            font-weight: 600;
-            padding: 3px 8px;
-            border-radius: 12px;
-            display: inline-block;
+        .badge-new {{
+            background-color: #dcfce7;
+            color: #166534;
         }}
-        .status-active {{ background-color: #dbeafe; color: #1d4ed8; }}
-        .status-pending {{ background-color: #f3f4f6; color: #6b7280; }}
-        .status-other {{ background-color: #ede9fe; color: #6d28d9; }}
-        .old-price {{ color: #888; text-decoration: line-through; font-size: 12px; margin-left: 6px; }}
-        .est-total {{ cursor: help; border-bottom: 1px dotted #888; }}
-        .links-cell {{ white-space: nowrap; }}
-        a {{ color: #0066cc; text-decoration: none; font-weight: 500; }}
-        a:hover {{ text-decoration: underline; }}
+        .badge-drop {{
+            background-color: #fee2e2;
+            color: #991b1b;
+        }}
     </style>
 </head>
 <body>
-    <h1>Michael Research Peninsula Homes for Sale</h1>
-    <div class="summary">
-        {total_count} total matches &bull;
-        <strong>{new_count} new</strong> &bull;
-        <strong>{drop_count} price drops</strong> since your last run<br>
-        <small>Est. Monthly includes P&amp;I ({down_pct} down, {loan_years}-yr @ {rate_pct}) + {tax_pct} CA property tax + ${annual_ins:,}/yr insurance + HOA. Hover over any monthly figure for the breakdown.</small>
+    <div class="container">
+        <h1>{page_title}</h1>
+        {nav_links_html}
+        <div class="scrape-banner">
+            <div>
+                <strong>Last Scraped:</strong> {scrape_timestamp} &bull;
+                <strong>Listings:</strong> {len(rows_html)} ({new_count} new, {drop_count} price drops)
+            </div>
+            <div>Auto-refreshes every {refresh_seconds // 60} min</div>
+        </div>
+        <table>
+            <thead>
+                <tr>
+                    <th>Photo</th>
+                    <th>Address</th>
+                    <th class="num">List Price</th>
+                    <th class="num">Est. Monthly</th>
+                    <th class="num">Beds / Baths</th>
+                    <th class="num">Sq Ft</th>
+                    <th class="num">HOA</th>
+                </tr>
+            </thead>
+            <tbody>
+                {table_body}
+            </tbody>
+        </table>
     </div>
-
-    <div class="controls">
-        <input type="text" id="searchInput" placeholder="Filter by city, address, NEW, or DROP..." onkeyup="filterTable()">
-        <label class="toggle-label">
-            <input type="checkbox" id="hidePendingToggle" onchange="filterTable()">
-            Hide Pending / Contingent
-        </label>
-        <span id="visibleCount">Showing {total_count} of {total_count}</span>
-    </div>
-
-    <table id="homesTable">
-        <thead>
-            <tr>
-                <th>Photo</th>
-                <th class="sortable" onclick="sortTable(1, 'num', this)">Price <span class="sort-arrow">⇅</span></th>
-                <th class="sortable" onclick="sortTable(2, 'str', this)">Status <span class="sort-arrow">⇅</span></th>
-                <th class="sortable" onclick="sortTable(3, 'num', this)">Est. Monthly <span class="sort-arrow">⇅</span></th>
-                <th class="sortable" onclick="sortTable(4, 'num', this)">HOA <span class="sort-arrow">⇅</span></th>
-                <th class="sortable" onclick="sortTable(5, 'num', this)">Beds <span class="sort-arrow">⇅</span></th>
-                <th class="sortable" onclick="sortTable(6, 'num', this)">Baths <span class="sort-arrow">⇅</span></th>
-                <th class="sortable" onclick="sortTable(7, 'num', this)">Sq Ft <span class="sort-arrow">⇅</span></th>
-                <th class="sortable" onclick="sortTable(8, 'num', this)">$/Sq Ft <span class="sort-arrow">⇅</span></th>
-                <th class="sortable" onclick="sortTable(9, 'num', this)">DOM <span class="sort-arrow">⇅</span></th>
-                <th class="sortable" onclick="sortTable(10, 'str', this)">Address <span class="sort-arrow">⇅</span></th>
-                <th>Links</th>
-            </tr>
-        </thead>
-        <tbody>
-            {''.join(rows_html)}
-        </tbody>
-    </table>
-
-    <script>
-        let currentSortCol = -1;
-        let sortAsc = true;
-
-        function filterTable() {{
-            const query = document.getElementById("searchInput").value.toLowerCase().trim();
-            const hidePending = document.getElementById("hidePendingToggle").checked;
-            const tbody = document.querySelector("#homesTable tbody");
-            const rows = Array.from(tbody.querySelectorAll("tr"));
-            let visible = 0;
-
-            rows.forEach(row => {{
-                const text = row.innerText.toLowerCase();
-                const status = row.getAttribute("data-status") || "";
-                const matchesSearch = text.includes(query);
-                const matchesStatus = !(hidePending && (status === "pending" || status === "contingent"));
-
-                const show = matchesSearch && matchesStatus;
-                row.style.display = show ? "" : "none";
-                if (show) visible++;
-            }});
-
-            document.getElementById("visibleCount").textContent =
-                `Showing ${{visible}} of ${{rows.length}}`;
-        }}
-
-        function sortTable(colIndex, type, headerEl) {{
-            const tbody = document.querySelector("#homesTable tbody");
-            const rows = Array.from(tbody.querySelectorAll("tr"));
-
-            if (currentSortCol === colIndex) {{
-                sortAsc = !sortAsc;
-            }} else {{
-                currentSortCol = colIndex;
-                sortAsc = true;
-            }}
-
-            rows.sort((a, b) => {{
-                const aVal = a.children[colIndex].getAttribute("data-sort") || "";
-                const bVal = b.children[colIndex].getAttribute("data-sort") || "";
-
-                if (type === "num") {{
-                    const aNum = parseFloat(aVal);
-                    const bNum = parseFloat(bVal);
-                    return sortAsc ? aNum - bNum : bNum - aNum;
-                }} else {{
-                    return sortAsc ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal);
-                }}
-            }});
-
-            rows.forEach(row => tbody.appendChild(row));
-
-            document.querySelectorAll("th.sortable .sort-arrow").forEach(span => {{
-                span.textContent = "⇅";
-            }});
-            headerEl.querySelector(".sort-arrow").textContent = sortAsc ? "▲" : "▼";
-        }}
-    </script>
 </body>
 </html>
 """
-    with open(filename, "w", encoding="utf-8") as f:
-        f.write(full_html)
 
-    return updated_history, new_count, drop_count
+
+def main() -> None:
+    os.makedirs(REPORT_DIR, exist_ok=True)
+
+    settings = load_settings(LOCATION_FILE)
+    seen_listings = load_seen_listings(SEEN_FILE)
+
+    now_pt = datetime.now(ZoneInfo("America/Los_Angeles"))
+    scrape_timestamp = now_pt.strftime("%B %d, %Y at %I:%M %p %Z")
+    iso_now = now_pt.isoformat()
+
+    locations: List[str] = settings["locations"]  # type: ignore[assignment]
+    max_price = int(float(settings["max_price"]))  # type: ignore[arg-type]
+    min_beds = int(settings["min_beds"])  # type: ignore[arg-type]
+
+    all_rows_html: List[str] = []
+    seen_urls_in_run: set = set()
+    total_new = 0
+    total_drops = 0
+    city_nav_items: List[str] = []
+
+    for idx, loc in enumerate(locations):
+        print(f"Scraping live listings for {loc}...")
+        city_df = pd.DataFrame()
+        try:
+            df = scrape_property(
+                location=loc,
+                listing_type="for_sale",
+                price_max=max_price,
+                beds_min=min_beds,
+            )
+            if df is not None and not df.empty:
+                dedup_col = "property_url" if "property_url" in df.columns else "street"
+                if dedup_col in df.columns:
+                    df = df.drop_duplicates(subset=[dedup_col])
+                city_df = df
+        except Exception as exc:
+            print(f"Error scraping {loc}: {exc}")
+
+        # Build rows & write the individual city HTML file right after scraping that city
+        city_rows, city_new, city_drops = build_rows_from_df(
+            city_df, settings, seen_listings, iso_now
+        )
+        city_slug = slugify_city(loc)
+        city_filename = f"{city_slug}.html"
+        city_filepath = os.path.join(REPORT_DIR, city_filename)
+
+        back_nav = '<div class="city-nav"><a href="../peninsula_homes_for_sale.html">&larr; All Peninsula Cities</a></div>'
+        city_html = render_html_report(
+            page_title=f"{loc} - Homes for Sale",
+            rows_html=city_rows,
+            scrape_timestamp=scrape_timestamp,
+            new_count=city_new,
+            drop_count=city_drops,
+            refresh_seconds=REFRESH_SECONDS,
+            nav_links_html=back_nav,
+        )
+        with open(city_filepath, "w", encoding="utf-8") as f:
+            f.write(city_html)
+
+        print(f"  -> Generated {city_filepath} ({len(city_rows)} listings)")
+        city_nav_items.append(
+            f'<a href="{REPORT_DIR}/{city_filename}">{loc} ({len(city_rows)})</a>'
+        )
+
+        # Accumulate unique listings across cities for the master report
+        if not city_df.empty:
+            for _, row in city_df.iterrows():
+                prop_key = safe_str(row.get("property_url")) or safe_str(row.get("street"))
+                if prop_key and prop_key not in seen_urls_in_run:
+                    seen_urls_in_run.add(prop_key)
+                    # Reuse already-built HTML row matching this listing
+            all_rows_html.extend(city_rows)
+            total_new += city_new
+            total_drops += city_drops
+
+        if idx < len(locations) - 1:
+            time.sleep(REQUEST_DELAY_SECONDS)
+
+    save_seen_listings(SEEN_FILE, seen_listings)
+
+    nav_bar = f'<div class="city-nav">{"".join(city_nav_items)}</div>'
+    master_html = render_html_report(
+        page_title="Peninsula Homes for Sale",
+        rows_html=all_rows_html,
+        scrape_timestamp=scrape_timestamp,
+        new_count=total_new,
+        drop_count=total_drops,
+        refresh_seconds=REFRESH_SECONDS,
+        nav_links_html=nav_bar,
+    )
+
+    with open(OUTPUT_HTML, "w", encoding="utf-8") as f:
+        f.write(master_html)
+
+    print(
+        f"Saved {len(all_rows_html)} total listings to {OUTPUT_HTML} "
+        f"({total_new} new, {total_drops} price drops) at {scrape_timestamp}."
+    )
 
 
 if __name__ == "__main__":
-    config, locations = load_from_location_file(LOCATION_FILE)
-
-    if not locations:
-        print(f"No locations found in '{LOCATION_FILE}'. Add at least one city or ZIP code and try again.")
-    else:
-        print(
-            f"Loaded {len(locations)} locations from {LOCATION_FILE} "
-            f"(Max Price: ${config['MAX_PRICE']:,}, Min Beds: {config['MIN_BEDROOMS']})"
-        )
-        seen_history = load_seen_history(SEEN_FILE)
-        results = search_peninsula_free(locations, config["MAX_PRICE"], config["MIN_BEDROOMS"])
-
-        if results.empty:
-            print("No homes found matching your criteria.")
-        else:
-            updated_history, new_count, drop_count = save_to_html(
-                results, seen_history, OUTPUT_FILE, config
-            )
-            save_seen_history(updated_history, SEEN_FILE)
-
-            print(
-                f"\n--- Done! {len(results)} total listings "
-                f"({new_count} new, {drop_count} price drops) ---"
-            )
-            print(f"Saved results to {OUTPUT_FILE}. Opening in your browser...")
+    main()
