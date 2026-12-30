@@ -9,10 +9,20 @@ from typing import Dict, List, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pymysql
 from homeharvest import scrape_property
 
+# --- DATABASE CONFIGURATION ---
+DB_CONFIG = {
+    "host": "fastsnowboarder.com",
+    "user": "fastsnow_housing",  # Replace with your MySQL username
+    "password": "password123123",
+    "database": "fastsnow_housing",
+    "port": 3306,
+    "connect_timeout": 10,
+}
+
 # --- Configuration ---
-LOCATION_FILE = os.path.join("location", "location.txt")
 SEEN_FILE = "seen_listings.json"
 REPORT_DIR = "htmlReport"
 OUTPUT_HTML = "peninsula_homes_for_sale.html"
@@ -20,8 +30,9 @@ REFRESH_SECONDS = 1800  # Auto-refresh browser every 30 minutes
 REQUEST_DELAY_SECONDS = 1.5  # Pause between city requests to avoid rate limits
 
 
-def load_settings(filepath: str) -> Dict[str, object]:
-    """Read search locations and filter settings from location/location.txt."""
+def load_settings_from_db() -> Dict[str, object]:
+    """Read search settings, mortgage parameters, and active cities from MySQL."""
+    # Fallback defaults in case the database is temporarily unreachable
     settings: Dict[str, object] = {
         "locations": [
             "San Mateo, CA",
@@ -30,40 +41,73 @@ def load_settings(filepath: str) -> Dict[str, object]:
             "Palo Alto, CA",
             "Mountain View, CA",
         ],
-        "max_price": 1500000,
+        "max_price": 1500000.0,
         "min_beds": 3,
+        "max_hoa": None,
+        "hide_pending": False,
         "down_payment_pct": 0.20,
         "interest_rate": 0.065,
+        "loan_term_years": 30,
         "property_tax_rate": 0.0125,
+        "annual_home_insurance": 1800.0,
     }
 
-    if not os.path.exists(filepath):
-        return settings
-
-    locations: List[str] = []
-    with open(filepath, "r", encoding="utf-8") as f:
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "=" in line:
-                key, val = [part.strip() for part in line.split("=", 1)]
-                key_lower = key.lower()
-                if key_lower == "max_price":
-                    settings["max_price"] = float(val)
-                elif key_lower == "min_beds":
-                    settings["min_beds"] = int(val)
-                elif key_lower == "down_payment_pct":
-                    settings["down_payment_pct"] = float(val)
-                elif key_lower == "interest_rate":
-                    settings["interest_rate"] = float(val)
-                elif key_lower == "property_tax_rate":
-                    settings["property_tax_rate"] = float(val)
+    connection = None
+    try:
+        print(f"Connecting to '{DB_CONFIG['database']}' on '{DB_CONFIG['host']}'...")
+        connection = pymysql.connect(
+            **DB_CONFIG, cursorclass=pymysql.cursors.DictCursor
+        )
+        with connection.cursor() as cursor:
+            # 1. Load search and mortgage settings from house_search
+            cursor.execute("SELECT * FROM house_search WHERE id = 1;")
+            row = cursor.fetchone()
+            if row:
+                if row.get("max_price") is not None:
+                    settings["max_price"] = float(row["max_price"])
+                if row.get("min_bedrooms") is not None:
+                    settings["min_beds"] = int(row["min_bedrooms"])
+                if row.get("max_hoa") is not None:
+                    settings["max_hoa"] = float(row["max_hoa"])
+                if row.get("hide_pending") is not None:
+                    settings["hide_pending"] = bool(row["hide_pending"])
+                if row.get("down_payment_pct") is not None:
+                    settings["down_payment_pct"] = float(row["down_payment_pct"])
+                if row.get("interest_rate") is not None:
+                    settings["interest_rate"] = float(row["interest_rate"])
+                if row.get("loan_term_years") is not None:
+                    settings["loan_term_years"] = int(row["loan_term_years"])
+                if row.get("property_tax_rate") is not None:
+                    settings["property_tax_rate"] = float(row["property_tax_rate"])
+                if row.get("annual_home_insurance") is not None:
+                    settings["annual_home_insurance"] = float(
+                        row["annual_home_insurance"]
+                    )
             else:
-                locations.append(line)
+                print("Warning: No row found in house_search with id = 1. Using defaults.")
 
-    if locations:
-        settings["locations"] = locations
+            # 2. Load active cities from search_locations
+            cursor.execute(
+                "SELECT location_name FROM search_locations "
+                "WHERE is_active = TRUE ORDER BY id ASC;"
+            )
+            locations = [
+                str(loc["location_name"]).strip()
+                for loc in cursor.fetchall()
+                if loc.get("location_name")
+            ]
+            if locations:
+                settings["locations"] = locations
+            print(
+                f"Loaded settings and {len(settings['locations'])} active location(s) from database."
+            )
+    except Exception as exc:
+        print(f"Error connecting to MySQL database: {exc}")
+        print("Using default fallback settings and locations...")
+    finally:
+        if connection:
+            connection.close()
+
     return settings
 
 
@@ -91,23 +135,25 @@ def calculate_monthly_payment(
     down_pct: float,
     annual_rate: float,
     tax_rate: float,
+    loan_term_years: int = 30,
+    annual_insurance: float = 0.0,
 ) -> float:
-    """Estimate monthly P&I + California property tax + HOA."""
+    """Estimate monthly P&I + California property tax + insurance + HOA."""
     loan_amount = price * (1.0 - down_pct)
     monthly_rate = annual_rate / 12.0
-    num_payments = 30 * 12
+    num_payments = loan_term_years * 12
 
     if monthly_rate > 0:
-        principal_interest = (
-            loan_amount
-            * (monthly_rate * math.pow(1 + monthly_rate, num_payments))
+        principal_interest = loan_amount * (
+            (monthly_rate * math.pow(1 + monthly_rate, num_payments))
             / (math.pow(1 + monthly_rate, num_payments) - 1)
         )
     else:
         principal_interest = loan_amount / num_payments
 
     monthly_tax = (price * tax_rate) / 12.0
-    return principal_interest + monthly_tax + hoa
+    monthly_insurance = annual_insurance / 12.0
+    return principal_interest + monthly_tax + monthly_insurance + hoa
 
 
 def safe_str(val: object, default: str = "") -> str:
@@ -153,9 +199,12 @@ def build_rows_from_df(
     """Filter listings, update seen_listings, and build HTML table rows."""
     max_price = float(settings["max_price"])  # type: ignore[arg-type]
     min_beds = int(settings["min_beds"])  # type: ignore[arg-type]
+    max_hoa = settings.get("max_hoa")
     down_pct = float(settings["down_payment_pct"])  # type: ignore[arg-type]
     annual_rate = float(settings["interest_rate"])  # type: ignore[arg-type]
     tax_rate = float(settings["property_tax_rate"])  # type: ignore[arg-type]
+    loan_term_years = int(settings["loan_term_years"])  # type: ignore[arg-type]
+    annual_insurance = float(settings["annual_home_insurance"])  # type: ignore[arg-type]
 
     rows_html: List[str] = []
     new_count = 0
@@ -169,6 +218,8 @@ def build_rows_from_df(
         hoa = safe_float(row.get("hoa_fee"))
 
         if price <= 0 or price > max_price or beds < min_beds:
+            continue
+        if max_hoa is not None and hoa > float(max_hoa):
             continue
 
         street = safe_str(row.get("street"))
@@ -213,6 +264,8 @@ def build_rows_from_df(
             down_pct=down_pct,
             annual_rate=annual_rate,
             tax_rate=tax_rate,
+            loan_term_years=loan_term_years,
+            annual_insurance=annual_insurance,
         )
 
         img_tag = (
@@ -430,7 +483,7 @@ def render_html_report(
 def main() -> None:
     os.makedirs(REPORT_DIR, exist_ok=True)
 
-    settings = load_settings(LOCATION_FILE)
+    settings = load_settings_from_db()
     seen_listings = load_seen_listings(SEEN_FILE)
 
     now_pt = datetime.now(ZoneInfo("America/Los_Angeles"))
@@ -440,6 +493,7 @@ def main() -> None:
     locations: List[str] = settings["locations"]  # type: ignore[assignment]
     max_price = int(float(settings["max_price"]))  # type: ignore[arg-type]
     min_beds = int(settings["min_beds"])  # type: ignore[arg-type]
+    hide_pending = bool(settings["hide_pending"])
 
     all_rows_html: List[str] = []
     seen_urls_in_run: set = set()
@@ -456,6 +510,7 @@ def main() -> None:
                 listing_type="for_sale",
                 price_max=max_price,
                 beds_min=min_beds,
+                exclude_pending=hide_pending,
             )
             if df is not None and not df.empty:
                 dedup_col = "property_url" if "property_url" in df.columns else "street"
@@ -497,7 +552,6 @@ def main() -> None:
                 prop_key = safe_str(row.get("property_url")) or safe_str(row.get("street"))
                 if prop_key and prop_key not in seen_urls_in_run:
                     seen_urls_in_run.add(prop_key)
-                    # Reuse already-built HTML row matching this listing
             all_rows_html.extend(city_rows)
             total_new += city_new
             total_drops += city_drops
